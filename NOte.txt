@@ -1,0 +1,265 @@
+
+🎯 PROJE PROMPTU
+
+GENEL BAKIŞ
+Bir Speech-to-Text (STT) sistemi geliştirmeni istiyorum. Sistem üç ana bileşenden oluşuyor:
+
+Frontend (Client) — Kullanıcının ses dosyası yüklediği ve metni gerçek zamanlı gördüğü arayüz
+Backend API — Ses dosyasını parçalayan, RabbitMQ'ya gönderen ve sonuçları birleştiren servis
+STT Worker — RabbitMQ'yu dinleyen, AI modeli ile sesi metne çeviren ve sonucu geri ileten modül
+
+
+MİMARİ GENEL ŞEMA
+[Frontend]
+    |
+    | HTTP multipart/form-data (ses dosyası)
+    v
+[Backend API]
+    |--- Ses dosyasını chunk'lara böler
+    |--- Her chunk'ı RabbitMQ'ya gönderir (stt.tasks kuyruğu)
+    |--- SSE ile frontend'e sonuç akışı (sıralı; aşağıya bakın)
+    v
+[RabbitMQ]
+    |
+    | stt.tasks (ses chunk'ları)
+    | stt.results (metin sonuçları) — TEK kanal; Redis kullanılmaz
+    v
+[STT Worker]
+    |--- Kuyruğu dinler
+    |--- AI modeli ile chunk'ı metne çevirir
+    |--- Sonucu stt.results kuyruğuna yazar
+
+
+KARAR ÖZETİ (Netleştirmeler)
+- Dağıtım: Tüm servisler Docker Compose ile. Sonuç akışı için yalnızca RabbitMQ (stt.results); Redis yok.
+- Frontend: Statik HTML + CSS + JS, nginx ile servis (hızlı kurulum; Next/React şart değil).
+- Chunk sırası: Worker’lar paralel bitirse bile backend, chunkIndex’e göre buffer’lar; SSE ile yalnızca 0,1,2… sırasıyla olay gönderir.
+- Overlap birleştirme: Komşu chunk metinlerinde kelime düzeyinde son/ön çakışma kırpılır (tekrarlayan kısım eklenmez); uygulama `merge` mantığında uygulanır.
+- Tamamlanma olayı: Son SSE olayı `status: "completed"`; `text` bu olayda boş veya opsiyonel özet; tüm parça metinleri önceki `partial` olaylarda gelmiştir.
+- Büyük dosya: İstemcide maksimum boyut sınırı yok; sunucu dosyayı akışlı işleyebildiği sürece (disk + chunk’lama) yüksek boyutlu ses de işlenir. “100 MB / 60 sn” ifadesi: tipik büyük dosyada kuyruğa ilk chunk’ların makul sürede girmesi hedefi; sınır kilidi değil.
+- STT modeli: faster-whisper / whisper / API — ortam değişkeni ile seçilebilir; uygulama birini varsayılan kullanır.
+- Metin düzeltme (AI): Transkript tamamlandıktan sonra kullanıcı bir butonla “AI ile düzelt” tetikler; backend tam metni alır, cümle veya paragraf modunda (seçilebilir) anlamsız/tekrarlı kısımları düzelterek SSE ile parça parça döner.
+
+
+1. FRONTEND (Client Arayüzü)
+Teknoloji: HTML + CSS + JS (Docker’da nginx)
+Özellikler ve Bileşenler:
+A) Dosya Yükleme Alanı
+
+Sürükle-bırak (drag & drop) veya tıklayarak dosya seçimi
+Desteklenen formatlar: .mp3, .wav, .ogg, .m4a, .flac, .mp4 (içindeki ses akışı)
+Maksimum dosya boyutu kontrolü olmasın; sunucu büyük dosyayı da chunk’layarak işleyebilmeli
+Seçilen dosyanın adı, boyutu ve süresi gösterilmeli
+
+B) İlerleme Çubuğu (Progress Bar)
+
+Ses dosyası chunk'lara bölündükçe ve her chunk işlendikçe bar dolmalı
+Bar üzerinde şu bilgiler gösterilmeli:
+
+"X / Y chunk işlendi" bilgisi
+Yüzde değeri (örn. %47)
+Tahmini kalan süre
+
+
+Animasyonlu, akıcı dolma efekti olmalı
+Renkli durum göstergesi:
+
+🔵 Mavi: Yükleniyor / İşleniyor
+🟢 Yeşil: Tamamlandı
+🔴 Kırmızı: Hata
+
+
+
+C) Metin Çıktı Alanı (Transcript)
+
+Veri geldikçe metin aşağıya doğru akmalı (streaming effect)
+Her yeni chunk'ın metni, önceki metnin altına eklenmeli (backend sırayı garanti eder)
+Otomatik scroll: Yeni metin geldiğinde alan otomatik aşağı kaymalı
+Metin tamamlanınca "Kopyala" ve "İndir (.txt)" butonları aktif olmalı
+Transkript bittikten sonra "AI ile düzelt" butonu: cümle veya paragraf modu seçimi; düzeltilmiş metin ayrı bir alanda veya aynı alanda güncellenerek akabilir (SSE)
+Chunk'lar arasında görsel ayraç veya hafif bir geçiş animasyonu olabilir
+
+D) Durum Yönetimi
+
+Uygulama şu durumları takip etmeli:
+
+idle → uploading → processing → completed | error
+
+
+Her durumda kullanıcıya açıklayıcı bir mesaj göster
+
+E) API Bağlantısı
+
+Backend'den transkript için Server-Sent Events (SSE) kullan
+Bağlantı kesilirse otomatik yeniden bağlanma (reconnect) denemesi yapılmalı
+Her SSE olayı şu formatı taşımalı:
+
+json{
+  "jobId": "uuid-xxxx",
+  "chunkIndex": 3,
+  "totalChunks": 10,
+  "text": "...bu chunk'ın metni...",
+  "status": "partial" | "completed" | "error"
+}
+
+F) Metin düzeltme SSE (ör. POST /refine sonrası veya ayrı stream URL’i)
+
+json{
+  "segmentIndex": 0,
+  "totalSegments": 5,
+  "text": "...düzeltilmiş parça...",
+  "status": "partial" | "completed" | "error"
+}
+
+
+2. BACKEND API
+Teknoloji: Python (FastAPI) — Docker
+Endpointler:
+POST /upload
+
+Multipart form-data ile ses dosyasını alır
+Dosyayı geçici dizine kaydeder
+Benzersiz bir jobId (UUID) oluşturur
+Ses dosyasını chunk'lara böler (aşağıya bakın)
+Her chunk'ı RabbitMQ'ya gönderir
+Hemen { jobId: "..." } döner
+
+GET /stream/:jobId
+
+SSE (Server-Sent Events) bağlantısı açar
+Yalnızca RabbitMQ stt.results kuyruğundan gelen mesajları işler (consumer tek süreçte veya net koordinasyon; scale gerekiyorsa ayrı tasarım)
+Gelen chunk sonuçları jobId bazlı buffer’da toplanır; yalnızca chunkIndex sırasıyla (0…N-1) SSE’ye yazılır
+İlgili jobId'ye ait sonuçları frontend'e akar
+Tüm chunk'lar tamamlanınca status: "completed" event'i gönderir
+
+POST /refine
+
+Body: tam metin + mod: "sentence" | "paragraph"
+Uygun LLM API (ortamda tanımlı anahtar / taban URL) ile metni anlamlı hale getirir
+Yanıt: SSE ile parça parça düzeltilmiş metin (segmentIndex sıralı)
+
+Ses Dosyası Parçalama Mantığı:
+
+ffmpeg (ve gerekirse pydub) ile ses dosyasını böl
+Her chunk 30 saniyelik ses segmenti olmalı (ayarlanabilir)
+Chunk'lar overlap'li: cümle kesmelerini önlemek için son 1 saniye bir sonraki chunk'a dahil edilir
+Her chunk binary (.wav formatı) olarak RabbitMQ'ya gönderilmeli
+
+RabbitMQ Mesaj Formatı (stt.tasks kuyruğu):
+json{
+  "jobId": "uuid-xxxx",
+  "chunkIndex": 0,
+  "totalChunks": 10,
+  "audioData": "<base64 encoded WAV binary>",
+  "language": "tr"
+}
+
+Not: Binary veri için audioData alanına Base64 encode edilmiş WAV verisi konulacak. Çok büyük dosyalarda ileride MinIO/S3 + referans genişletilebilir.
+
+Hata Yönetimi:
+
+Chunk gönderimi başarısız olursa en fazla 3 kez tekrar dene
+Tüm retry'lar başarısız olursa job'u error durumuna al ve frontend'e bildir
+
+
+3. STT WORKER
+Teknoloji: Python
+AI Model: faster-whisper (varsayılan), openai-whisper veya OpenAI Whisper API — env ile seçim
+
+Worker Davranışı:
+
+RabbitMQ stt.tasks kuyruğuna bağlan
+Mesaj geldiğinde:
+
+Base64'ten WAV binary'ye decode et
+Geçici dosyaya yaz
+AI modeli ile transkribe et
+Geçici dosyayı sil
+
+
+Sonucu stt.results kuyruğuna yazar:
+
+json{
+  "jobId": "uuid-xxxx",
+  "chunkIndex": 0,
+  "totalChunks": 10,
+  "text": "İşte bu chunk'ın metni...",
+  "status": "partial"
+}
+
+Son chunk’ta (chunkIndex == totalChunks - 1) ayrıca "status": "completed" gönderilir; diğer chunk’larda "partial".
+
+Worker Konfigürasyonu:
+
+Aynı anda birden fazla worker çalışabilmeli (horizontal scaling)
+Model bir kez yüklenmeli, her mesajda tekrar yüklenmemeli (model warm-up)
+GPU varsa otomatik kullanmalı (device="cuda")
+
+
+4. RABBITMQ KONFIGÜRASYONU
+Exchange: stt.exchange (direct)
+Kuyruklar:
+  - stt.tasks     → Worker'ların dinlediği kuyruk
+  - stt.results   → Backend API'nin dinlediği kuyruk
+
+Bağlantı: amqp://user:password@rabbitmq:5672/ (Docker içi host adı rabbitmq)
+
+stt.tasks kuyruğu durable olmalı (broker yeniden başlasa bile mesajlar kaybolmasın)
+Mesajlar persistent olarak işaretlenmeli
+prefetch_count = 1 olarak ayarla (her worker bir mesaj alsın, bitince yenisini)
+
+
+5. ORTAM DEĞİŞKENLERİ (.env)
+env# RabbitMQ
+RABBITMQ_URL=amqp://guest:guest@rabbitmq:5672/
+
+# STT Worker
+WHISPER_MODEL=medium
+WHISPER_DEVICE=cpu
+WHISPER_LANGUAGE=tr
+STT_BACKEND=faster_whisper
+
+# Metin düzeltme (LLM)
+OPENAI_API_KEY=
+OPENAI_BASE_URL=https://api.openai.com/v1
+REFINE_MODEL=gpt-4o-mini
+
+# Backend
+MAX_CHUNK_DURATION=30
+CHUNK_OVERLAP_SECONDS=1
+TEMP_DIR=/tmp/stt_uploads
+
+# Frontend (build/runtime)
+API_PUBLIC_URL=http://localhost:8001
+
+
+6. DOCKER COMPOSE
+Tüm servisleri tek komutla ayağa kaldıracak docker-compose.yml:
+- rabbitmq: RabbitMQ + Management UI
+- backend: FastAPI
+- worker: STT Worker (scale: 2 önerilir)
+- frontend: nginx + statik dosyalar
+
+Not: stt.results tek consumer ile işlenecek şekilde backend tek replika veya açıkça tanımlı tüketim; aksi halde job bazlı yönlendirme gerekir.
+
+
+7. AKIŞ DİYAGRAMI (Tam Senaryo)
+1. Kullanıcı frontend'den ses dosyası yükler
+2. Backend dosyayı alır → jobId üretir → N chunk'a böler
+3. Her chunk RabbitMQ stt.tasks kuyruğuna gönderilir
+4. Frontend GET /stream/:jobId ile SSE bağlantısı açar
+5. Worker chunk'ı alır → Whisper ile metne çevirir → stt.results'a yazar
+6. Backend stt.results'ı dinler → buffer’da sıraya koyar → overlap merge → SSE ile frontend'e iletir
+7. Frontend gelen metni progress bar'ı güncelleyerek ekrana yazar
+8. Tüm chunk'lar bitince "Tamamlandı" durumu gösterilir
+9. İsteğe bağlı: Kullanıcı "AI ile düzelt"e basar → POST /refine → düzeltilmiş metin SSE ile akar
+
+
+8. KABUL KRİTERLERİ
+
+ Tipik ~100 MB ses dosyası makul sürede (ör. ~60 sn içinde) işleme ve ilk chunk sonuçları akışa girmeye başlamalı; çok daha büyük dosyalar da boyut sınırı olmadan işlenebilmeli (süre ortama göre uzar)
+ Progress bar gerçek zamanlı güncellenmeli
+ Metin chunk sırasına göre doğru sırada birleştirilmeli; overlap tekrarları kullanıcıya yansımamalı
+ Worker çökerse RabbitMQ mesajı tekrar kuyruğa dönmeli (nack + requeue)
+ Aynı anda birden fazla dosya farklı jobId'lerle işlenebilmeli
+ Türkçe ses için uygun model ile yüksek okunabilirlik (ör. medium model)

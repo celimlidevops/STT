@@ -1,0 +1,59 @@
+services:
+  rabbitmq:
+    image: rabbitmq:3-management
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+    environment:
+      RABBITMQ_DEFAULT_USER: guest
+      RABBITMQ_DEFAULT_PASS: guest
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  backend:
+    build: ./backend
+    ports:
+      - "${BACKEND_HOST_PORT:-8001}:8000"
+    environment:
+      RABBITMQ_URL: amqp://guest:guest@rabbitmq:5672/
+      TEMP_DIR: /tmp/stt_uploads
+      MAX_CHUNK_DURATION: "${MAX_CHUNK_DURATION:-30}"
+      CHUNK_OVERLAP_SECONDS: "${CHUNK_OVERLAP_SECONDS:-1}"
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_BASE_URL: ${OPENAI_BASE_URL:-https://api.openai.com/v1}
+      REFINE_MODEL: ${REFINE_MODEL:-gpt-4o-mini}
+    volumes:
+      - stt_uploads:/tmp/stt_uploads
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+
+  worker:
+    build: ./worker
+    environment:
+      RABBITMQ_URL: amqp://guest:guest@rabbitmq:5672/
+      WHISPER_MODEL: ${WHISPER_MODEL:-medium}
+      WHISPER_DEVICE: ${WHISPER_DEVICE:-cpu}
+      WHISPER_LANGUAGE: ${WHISPER_LANGUAGE:-tr}
+      HF_TOKEN: ${HF_TOKEN:-}
+      # CPU konteynerde GPU araması uyarılarını azalt (zararsız uyarıydu)
+      ORT_LOG_SEVERITY_LEVEL: "3"
+    volumes:
+      - hf_whisper_cache:/root/.cache/huggingface
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+
+  frontend:
+    build: ./frontend
+    ports:
+      - "3000:80"
+    depends_on:
+      - backend
+
+volumes:
+  stt_uploads:
+  hf_whisper_cache:

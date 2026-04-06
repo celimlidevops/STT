@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>STT</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <h1>Konuşmayı metne</h1>
+      <p class="sub">Ses yükleyin; transkript canlı akar. İsterseniz sonra AI ile düzeltin.</p>
+    </header>
+
+    <section class="card dropzone" id="dropzone">
+      <input type="file" id="file" accept=".mp3,.wav,.ogg,.m4a,.flac,.mp4,video/mp4,audio/*" hidden />
+      <p>Dosyayı sürükleyin veya <button type="button" class="link" id="pick">seçin</button></p>
+      <p class="meta" id="meta"></p>
+    </section>
+
+    <section class="card" id="statusBar">
+      <div class="state" id="state">Hazır</div>
+      <div class="bar-wrap">
+        <div class="bar" id="bar"></div>
+      </div>
+      <div class="stats" id="stats"></div>
+    </section>
+
+    <section class="card">
+      <div class="toolbar">
+        <h2>Transkript</h2>
+        <div class="actions">
+          <button type="button" id="copy" disabled>Kopyala</button>
+          <button type="button" id="download" disabled>İndir (.txt)</button>
+        </div>
+      </div>
+      <div class="out" id="out"></div>
+    </section>
+
+    <section class="card refine">
+      <h2>AI ile düzelt</h2>
+      <p class="hint">Tamamlanan metni cümle veya paragraf bazında düzenler (sunucuda OPENAI_API_KEY gerekir).</p>
+      <div class="row">
+        <label><input type="radio" name="mode" value="paragraph" checked /> Paragraf</label>
+        <label><input type="radio" name="mode" value="sentence" /> Cümle</label>
+        <button type="button" id="refineBtn" disabled>Düzeltmeyi başlat</button>
+      </div>
+      <div class="out refined" id="refined"></div>
+    </section>
+  </div>
+  <script src="app.js"></script>
+</body>
+</html>
